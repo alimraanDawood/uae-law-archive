@@ -688,12 +688,12 @@ def cmd_run(args):
                         conn.commit()
                 if done % 300 == 0:
                     push_state(conn, s3, args.shard, wlock)
-                if done % 100 == 0 or done == len(todo):
+                if done % 20 == 0 or done == len(todo):
                     rate = done / max(1, time.time() - t0)
                     eta = (len(todo) - done) / max(rate, 1e-6) / 60
                     log(f"{name} {done}/{len(todo)}  {rate:.2f}/s  eta {eta:.0f} min  "
                         f"uploaded {run_stats['uploaded']} dup {run_stats['dups']} "
-                        f"failed {run_stats['failed']}  429/503 pauses {PACER.hits}  "
+                        f"failed {run_stats['failed']}  429/503 pauses {PACER.hits} gap {PACER.gap:.1f}s  "
                         f"{run_stats['bytes_uploaded'] / 1e9:.2f} GB")
                     if shutil.disk_usage(HERE).free < MIN_FREE_DISK:
                         log("!! disk below 2 GB free: stopping")
