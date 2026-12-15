@@ -1,0 +1,8 @@
+.env
+state-*.sqlite*
+*.snap
+catalog/
+merge-tmp/
+remaining.txt
+lib/
+__pycache__/
