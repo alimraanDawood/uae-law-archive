@@ -264,8 +264,10 @@ def db(path=None):
     CREATE TABLE IF NOT EXISTS docs(
       sha256 TEXT PRIMARY KEY, s3_key TEXT, size INT, pages INT, has_text INT, title TEXT,
       title_normalized TEXT, jurisdiction TEXT, lang TEXT, doc_type TEXT, number TEXT,
-      year TEXT, source TEXT, created TEXT);
+      year TEXT, source TEXT, created TEXT, complete INT);
     """)
+    if "complete" not in [r[1] for r in c.execute("PRAGMA table_info(docs)")]:
+        c.execute("ALTER TABLE docs ADD COLUMN complete INT")
     return c
 
 
@@ -314,24 +316,41 @@ def cmd_status(args):
 
 
 class Pacer:
-    """Shared cool-off: one 429/503 pauses every worker."""
+    """One request rate shared by all workers, adapted to the archive's answers.
+
+    Starts at one request every 2 s. Every 429/503 widens the gap by half and pauses
+    everyone; every 25 clean answers narrow it by 10%, never below MIN_GAP.
+    """
+
+    MIN_GAP = 0.6
+    MAX_GAP = 30.0
 
     def __init__(self):
-        self.until = 0.0
         self.lock = threading.Lock()
+        self.gap = 2.0
+        self.next_slot = 0.0
         self.hits = 0
+        self.ok = 0
 
     def wait(self):
-        while True:
-            d = self.until - time.time()
-            if d <= 0:
-                return
-            time.sleep(min(d, 5))
+        with self.lock:
+            slot = max(time.time(), self.next_slot)
+            self.next_slot = slot + self.gap
+        d = slot - time.time()
+        if d > 0:
+            time.sleep(d)
+
+    def success(self):
+        with self.lock:
+            self.ok += 1
+            if self.ok % 25 == 0:
+                self.gap = max(self.MIN_GAP, self.gap * 0.9)
 
     def penalize(self, secs):
         with self.lock:
             self.hits += 1
-            self.until = max(self.until, time.time() + secs)
+            self.gap = min(self.MAX_GAP, self.gap * 1.5)
+            self.next_slot = max(self.next_slot, time.time() + secs)
 
 
 PACER = Pacer()
@@ -360,8 +379,10 @@ def get(url, stream=True):
             back = min(160, 10 * 2 ** attempt) + random.uniform(0, 5)
             if r.status_code in (429, 503):
                 PACER.penalize(back)
-            time.sleep(back)
+            else:
+                time.sleep(back)
             continue
+        PACER.success()
         return r
     raise Transient(last or "retries exhausted")
 
@@ -397,10 +418,19 @@ def other_captures(original, tried):
     return out[:4]
 
 
+def is_complete(data):
+    # a whole PDF ends with %%EOF; old captures were often cut off (many at exactly 1 MiB)
+    return b"%%EOF" in data[-4096:]
+
+
 def fetch_pdf(row):
-    """Return (bytes, used_ts) or raise."""
+    """Return (bytes, used_ts, complete) or raise.
+
+    Prefers a complete capture; if every capture is cut off, returns the largest one.
+    """
     tried = []
     reasons = []
+    partial = None  # (data, ts)
     urls = [(row["archived_ts"], row["wayback_raw_url"])]
     alt_done = False
     while urls:
@@ -410,9 +440,14 @@ def fetch_pdf(row):
             r = get(url)
             if r.status_code == 200:
                 data = read_body(r)
+                if is_pdf(data) and is_complete(data):
+                    return data, ts, True
                 if is_pdf(data):
-                    return data, ts
-                reasons.append(f"{ts}: not a PDF ({r.headers.get('content-type', '?')})")
+                    reasons.append(f"{ts}: cut-off capture ({len(data)} bytes)")
+                    if partial is None or len(data) > len(partial[0]):
+                        partial = (data, ts)
+                else:
+                    reasons.append(f"{ts}: not a PDF ({r.headers.get('content-type', '?')})")
             else:
                 reasons.append(f"{ts}: HTTP {r.status_code}")
                 r.close()
@@ -422,6 +457,8 @@ def fetch_pdf(row):
             alt_done = True
             for alt in other_captures(row["original_url"], tried):
                 urls.append((alt, f"https://web.archive.org/web/{alt}id_/{row['original_url']}"))
+    if partial:
+        return partial[0], partial[1], False
     raise RuntimeError("permanent: " + "; ".join(reasons)[:900])
 
 
@@ -481,7 +518,7 @@ class Library:
 
 
 def process(row, lib):
-    data, used_ts = fetch_pdf(row)
+    data, used_ts, complete = fetch_pdf(row)
     sha = hashlib.sha256(data).hexdigest()
     with lib.lock:
         if sha in lib.known:
@@ -509,7 +546,7 @@ def process(row, lib):
     pages, has_text = analyse_pdf(data)
     return {"sha": sha, "used_ts": used_ts, "dup": False,
             "doc": (sha, key, len(data), pages, has_text, title, nt, jur, lang,
-                    doc_type, number, year, row["source"], now())}
+                    doc_type, number, year, row["source"], now(), int(complete))}
 
 
 def now():
@@ -627,7 +664,7 @@ def cmd_run(args):
                 try:
                     res = fut.result()
                     if res.get("doc"):
-                        write("INSERT OR IGNORE INTO docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", res["doc"])
+                        write("INSERT OR IGNORE INTO docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", res["doc"])
                         run_stats["uploaded"] += 1
                         run_stats["bytes_uploaded"] += res["doc"][2]
                     else:
@@ -685,7 +722,7 @@ def merged_catalog(s3, run_stats=None):
     shards = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=f"{PREFIX}state/"):
         for o in page.get("Contents", []):
-            if o["Key"].endswith(".sqlite"):
+            if o["Key"].endswith(".sqlite") and "test" not in os.path.basename(o["Key"]):
                 p = os.path.join(tmpdir, os.path.basename(o["Key"]))
                 s3.download_file(BUCKET, o["Key"], p)
                 shards.append(p)
@@ -693,6 +730,7 @@ def merged_catalog(s3, run_stats=None):
     m = db(merged_path)
     rank = "CASE {t}.status WHEN 'done' THEN 3 WHEN 'failed' THEN 2 ELSE 1 END"
     for p in shards:
+        db(p).close()  # bring older state files up to the current schema
         m.execute("ATTACH DATABASE ? AS s", (p,))
         m.execute("INSERT OR IGNORE INTO docs SELECT * FROM s.docs")
         m.execute("INSERT OR IGNORE INTO rows SELECT * FROM s.rows")
@@ -738,7 +776,7 @@ def write_catalog(conn, s3, run_stats=None):
         d["near_dup_group"] = ""
         d["preferred_in_group"] = ""
         d["translation_key"] = ""
-        d["notes"] = ""
+        d["notes"] = ("cut-off capture: no complete copy found in the archive" if d.get("complete") == 0 else "")
         if d["number"] and d["year"] != "undated" and d["doc_type"] != "other":
             k = f"{d['jurisdiction']}|{d['lang']}|{d['doc_type']}|{d['number']}|{d['year']}"
             groups.setdefault(k, []).append(d)
@@ -826,7 +864,8 @@ def write_catalog(conn, s3, run_stats=None):
                "exact_duplicate_urls_merged": sum(len(s) - 1 for s in by_sha.values() if len(s) > 1),
                "near_dup_groups": gi,
                "failures": sum(1 for r in rows if r["status"] == "failed"),
-               "no_text_layer": sum(1 for d in docs if d["has_text"] == 0)}
+               "no_text_layer": sum(1 for d in docs if d["has_text"] == 0),
+               "cut_off_captures": sum(1 for d in docs if d.get("complete") == 0)}
     for r in rows:
         k = f"{r['priority']}:{r['status']}"
         summary["rows_by_status"][k] = summary["rows_by_status"].get(k, 0) + 1
