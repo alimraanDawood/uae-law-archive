@@ -636,7 +636,8 @@ def cmd_run(args):
         if STOP.is_set():
             break
         conn.row_factory = sqlite3.Row
-        todo = [dict(r) for r in conn.execute(f"SELECT * FROM rows WHERE {where} ORDER BY priority, source, rowid")]
+        todo = [dict(r) for r in conn.execute(f"SELECT * FROM rows WHERE {where} ORDER BY priority, source, rowid")
+                if in_scope(r["source"], args.scope)]  # the scope may have been narrowed since loading
         conn.row_factory = None
         if args.limit:
             todo = todo[:args.limit]
@@ -703,9 +704,9 @@ def cmd_run(args):
                 submit_next()
     run_stats["finished"] = now()
     push_state(conn, s3, args.shard, wlock)
-    remaining = conn.execute(
-        "SELECT count(*) FROM rows WHERE status='pending' OR "
-        "(status='failed' AND error LIKE 'transient:%' AND attempts < 3)").fetchone()[0]
+    remaining = sum(1 for (src,) in conn.execute(
+        "SELECT source FROM rows WHERE status='pending' OR "
+        "(status='failed' AND error LIKE 'transient:%' AND attempts < 3)") if in_scope(src, args.scope))
     run_stats["remaining"] = remaining
     with open(os.path.join(HERE, "remaining.txt"), "w") as f:
         f.write(str(remaining))
