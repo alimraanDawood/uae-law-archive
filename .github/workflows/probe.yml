@@ -1,0 +1,26 @@
+name: probe
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: One polite request per site
+        run: |
+          UA="uae-law-archive/1.0 (personal legal research)"
+          for u in \
+            https://elaws.moj.gov.ae/ \
+            https://dlp.dubai.gov.ae/ \
+            https://legal.dubai.gov.ae/ \
+            https://uaelegislation.gov.ae/en \
+            https://www.moj.gov.ae/ \
+            https://www.mohre.gov.ae/ \
+            https://mohap.gov.ae/ \
+            https://www.moiat.gov.ae/ \
+            https://www.economy.gov.ae/ \
+            https://u.ae/ ; do
+            out=$(curl -s -o /dev/null -m 25 -A "$UA" -w "%{http_code} %{time_total}s" "$u" || echo "fail")
+            echo "$u -> $out"
+            sleep 2
+          done
